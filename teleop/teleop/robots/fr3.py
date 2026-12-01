@@ -261,6 +261,8 @@ class fr3Robot(Robot):
     def _start_control_mode(self, control_mode: str) -> None:
         # A joint policy or a failed restart must not look like a live EE policy.
         self._cartesian_policy_started = False
+        self._tracking_native_hold = None
+        self._tracking_owned_hold = None
         self._tracking_impedance_applied = None
         self._reset_ik_guard()
         if control_mode == "joint":
@@ -738,6 +740,11 @@ class fr3Robot(Robot):
         even with no replay targets. Custom experiments and recovery keep their
         explicit measured-pose restart contract.
         """
+        from teleop.tracking_hold import check, native_hold
+        held = native_hold(self)
+        if held and self.control_mode == 'ee':
+            check(self, held)
+            return True
         if (self.control_mode != "ee" or not self._cartesian_policy_started
                 or getattr(self, '_tracking_impedance_override', None) is not None
                 or getattr(self, '_tracking_impedance_applied', None) is not None

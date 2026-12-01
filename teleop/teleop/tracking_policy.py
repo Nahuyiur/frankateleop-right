@@ -35,6 +35,12 @@ class TrackingHybridJointImpedanceControl(HybridJointImpedanceControl):
         self.friction_velocity = float(friction_velocity_rad_s)
         self.joint_vel_desired = torch.nn.Parameter(torch.zeros_like(self.joint_pos_desired))
         self.target_sequence = torch.nn.Parameter(torch.zeros(1))
+        # 0: streamed tracking (existing expiry); 1: explicit stationary owned
+        # hold; 2: stationary native handoff; 3: ordinary PD after a new native
+        # target, with the old bias smoothly fading. No targets are synthesized.
+        self.hold_mode = torch.nn.Parameter(torch.zeros(1))
+        self.hold_target = self.joint_pos_desired.detach().clone()
+        self.last_hold_mode = 0
         self.previous_sequence = -1.
         self.target_age_ticks = 0
         self.fade_ticks = int(1000*VELOCITY_REFERENCE['stale_fade_start_s'])
@@ -45,6 +51,15 @@ class TrackingHybridJointImpedanceControl(HybridJointImpedanceControl):
         self.native_tracking_command[3] = -1.
 
     def forward(self, state_dict: Dict[str,torch.Tensor]) -> Dict[str,torch.Tensor]:
+        mode = int(self.hold_mode[0])
+        if mode in (1, 2) and self.last_hold_mode not in (1, 2):
+            self.hold_target = self.joint_pos_desired.detach().clone()
+        if mode in (1, 2) and not bool(torch.equal(self.hold_target, self.joint_pos_desired)):
+            # A default/native consumer cannot carry compensation to an unrelated
+            # target. An owned tracking update explicitly requests mode zero.
+            mode = 3
+            self.hold_mode.data.fill_(3.)
+        self.last_hold_mode = mode
         sequence = float(self.target_sequence[0])
         if sequence != self.previous_sequence:
             self.previous_sequence = sequence
@@ -56,6 +71,8 @@ class TrackingHybridJointImpedanceControl(HybridJointImpedanceControl):
             self.idle_ticks = min(self.idle_ticks+1,1000000)
         freshness = max(0.,min(1.,float(self.zero_ticks-self.target_age_ticks)/(self.zero_ticks-self.fade_ticks)))
         velocity = torch.clamp(self.joint_vel_desired,-self.max_velocity,self.max_velocity)*freshness
+        if mode != 0:
+            velocity = torch.zeros_like(velocity)
         q,dq = state_dict['joint_positions'],state_dict['joint_velocities']
         jacobian = self.robot_model.compute_jacobian(q)
         feedback = self.joint_pd(q,dq,self.joint_pos_desired,velocity,jacobian)
@@ -65,7 +82,11 @@ class TrackingHybridJointImpedanceControl(HybridJointImpedanceControl):
             torque = torque+self.friction*torch.tanh(velocity.to(dtype=torch.float32)/self.friction_velocity)
         if self.integral_time_s > 0.:
             z = self.integral_state
-            if self.idle_ticks < self.integral_idle_ticks:
+            if mode in (1, 2):
+                # Freeze the already bounded compensation; do not accumulate
+                # integral torque while planning or after native handoff.
+                z = z
+            elif mode == 0 and self.idle_ticks < self.integral_idle_ticks:
                 z = z+.001*((self.joint_pos_desired-q).to(dtype=torch.float32)/self.integral_time_s-z/self.integral_leak_s)
             else:
                 z = z*math.exp(-.001/.2)

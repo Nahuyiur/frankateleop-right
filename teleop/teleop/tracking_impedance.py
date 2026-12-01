@@ -76,6 +76,8 @@ def clear(robot):
     robot._tracking_last_target = None
     robot._tracking_had_hold = False
     robot._tracking_record_id = 0
+    robot._tracking_owned_hold = None
+    robot._tracking_native_hold = None
 
 
 def start(robot):
@@ -87,6 +89,8 @@ def start(robot):
     integral,friction = terms.get('integral'),terms.get('friction')
     if not interface.use_grav_comp or interface.metadata.hz != 1000:
         raise RuntimeError('tracking formula requires the verified 1 kHz gravity-compensated backend')
+    from teleop.tracking_hold import adopt
+    adopted = adopt(robot, gains, integral, friction)
     q = interface.get_joint_positions()
     policy = TrackingHybridJointImpedanceControl(joint_pos_current=q,
         robot_model=interface.robot_model, ignore_gravity=True,
@@ -107,7 +111,7 @@ def start(robot):
              Path(inspect.getfile(type(interface))),Path(inspect.getfile(TrackingHybridJointImpedanceControl)),
              Path(inspect.getfile(TrackingHybridJointImpedanceControl.__bases__[0])),
              Path(inspect.getfile(validate_gains)),Path(inspect.getfile(type(policy.joint_pd))),
-             Path(__file__).with_name('tracking_static.py')]
+             Path(__file__).with_name('tracking_static.py'), Path(__file__).with_name('tracking_hold.py')]
     reference=robot._tracking_reference
     law=control_law(robot._tracking_velocity_mode)
     record = dict(gains=actual, formula=law['formula'], control_law_id=law['id'], velocity_formula=law['velocity_formula'], controller='TrackingHybridJointImpedanceControl',
@@ -124,14 +128,17 @@ def start(robot):
         record['velocity_reference'] = dict(record['velocity_reference'],
             timebase='scheduled_ns', stale_fade_start_s=policy.fade_ticks/1000,
             stale_zero_s=policy.zero_ticks/1000)
-    interface.send_torch_policy(policy, blocking=False)
-    record.update(policy_episode=int(interface._teleop_goal_episode), applied_ns=time.time_ns())
+    if adopted is None:
+        interface.send_torch_policy(policy, blocking=False)
+        record.update(policy_episode=int(interface._teleop_goal_episode), applied_ns=time.time_ns())
+    else:
+        record = adopted
     robot._tracking_impedance_applied = record
     robot._tracking_reference_index = 0
     robot._tracking_last_scheduled_ns = None
     robot._tracking_previous_target = None
     robot._tracking_velocity = torch.zeros(7)
-    robot._tracking_velocity_sequence = 0
+    robot._tracking_velocity_sequence = int(getattr(robot, '_tracking_owned_hold', {}).get('target_sequence', 0)) if adopted else 0
     robot._tracking_velocity_sample = None
     robot._tracking_last_update_monotonic = None
     robot._tracking_static_frozen = None
@@ -218,10 +225,12 @@ def update_target(robot, joints, position=None, quaternion=None, *, hold=False):
             velocity=old+torch.clamp(filtered-old,-step,step)
     sequence=robot._tracking_velocity_sequence+1
     updated=robot.robot.update_current_policy(dict(joint_pos_desired=joints,joint_vel_desired=velocity,
-                                                  target_sequence=torch.tensor([float(sequence)])))
+                                                  target_sequence=torch.tensor([float(sequence)]),
+                                                  hold_mode=torch.zeros(1)))
     if updated == -1:
         raise RuntimeError('Desired position/velocity update was not acknowledged')
     robot._tracking_velocity_sequence=sequence
+    robot._tracking_owned_hold = None
     robot._tracking_last_update_monotonic=now
     robot._tracking_previous_target=None if hold else joints
     robot._tracking_velocity=velocity
@@ -242,6 +251,7 @@ def update_target(robot, joints, position=None, quaternion=None, *, hold=False):
 
 
 def snapshot(robot):
+    from teleop.tracking_hold import native_hold
     record = copy.deepcopy(getattr(robot, '_tracking_impedance_applied', None))
     if record is not None:
         from polymetis_pb2 import Empty
@@ -249,5 +259,7 @@ def snapshot(robot):
         if episode.start != record['policy_episode'] or episode.end != -1:
             raise RuntimeError('experiment policy is no longer active')
         record['last_velocity_command']=copy.deepcopy(getattr(robot,'_tracking_velocity_sample',None))
-    return dict(defaults=defaults(robot), pending=copy.deepcopy(getattr(robot,'_tracking_impedance_override',None)),
-                applied=record, mode=robot.control_mode)
+    return dict(stationary_holding_version=1, defaults=defaults(robot), pending=copy.deepcopy(getattr(robot,'_tracking_impedance_override',None)),
+                applied=record, mode=robot.control_mode,
+                holding=copy.deepcopy(getattr(robot, '_tracking_owned_hold', None)),
+                native_holding=copy.deepcopy(native_hold(robot)))

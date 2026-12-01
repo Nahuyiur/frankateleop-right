@@ -56,6 +56,8 @@ class ZMQServerRobot:
         self._stop_event = threading.Event()
         self._replay_token = None
         self._replay_original_mode = None
+        self._released_hold_token = None
+        self._released_hold_receipt = None
         self._feedback = None
         if os.environ.get('MOZI_RPC_FEEDBACK', '0') == '1':
             from teleop.zmq_core.feedback_server import FeedbackServer
@@ -92,16 +94,21 @@ class ZMQServerRobot:
                     motion_methods = {"command_joint_state", "command_ee_pose", "move_to_joint_positions",
                                       "command_replay_joints", "set_replay_mode", "release_replay",
                                       "ensure_cartesian_teleop", "command_gripper", "configure_tracking_impedance",
-                                      "configure_online_tracking", "queue_online_reference", "configure_tracking_static", "freeze_tracking_target", "get_tracking_static_sample",
+                                      "configure_online_tracking", "queue_online_reference", "hold_tracking_target", "release_tracking_hold", "configure_tracking_static", "freeze_tracking_target", "get_tracking_static_sample",
                                       "configure_tracking_native", "get_tracking_native", "start_tracking_native", "finish_tracking_native", "configure_tracking_record"}
-                    if method in motion_methods:
+                    completed_release = (method == "release_replay" and not args
+                                         and token is not None and token == self._released_hold_token
+                                         and self._replay_token is None)
+                    if method in motion_methods and not completed_release:
                         if self._replay_token is not None and token != self._replay_token:
                             raise RuntimeError("robot is reserved for episode replay")
                         if token is not None and token != self._replay_token:
                             raise RuntimeError("replay reservation is no longer valid")
-                        if method in {"set_replay_mode", "command_replay_joints", "release_replay", "configure_tracking_impedance", "configure_online_tracking", "queue_online_reference", "configure_tracking_static", "freeze_tracking_target", "get_tracking_static_sample", "configure_tracking_native", "get_tracking_native", "start_tracking_native", "finish_tracking_native", "configure_tracking_record"} and not self._replay_token:
+                        if method in {"set_replay_mode", "command_replay_joints", "release_replay", "configure_tracking_impedance", "configure_online_tracking", "queue_online_reference", "hold_tracking_target", "release_tracking_hold", "configure_tracking_static", "freeze_tracking_target", "get_tracking_static_sample", "configure_tracking_native", "get_tracking_native", "start_tracking_native", "finish_tracking_native", "configure_tracking_record"} and not self._replay_token:
                             raise RuntimeError("replay reservation required")
-                    if method == "get_replay_capabilities":
+                    if completed_release:
+                        result = self._released_hold_receipt
+                    elif method == "get_replay_capabilities":
                         result = {"version": 1, "recording_observations": True, "reserved": self._replay_token is not None, "replay_feedback": True, "tracking_impedance": 3, "static_sampling": 1, "native_tracking": 1}
                     elif method == "reserve_replay":
                         if not isinstance(token, str) or not token:
@@ -110,7 +117,9 @@ class ZMQServerRobot:
                             raise RuntimeError("robot is already reserved for replay")
                         if self._replay_token is None:
                             self._replay_original_mode = self._robot.get_control_mode()
-                            self._replay_token = token
+                            self._released_hold_token = None
+                        self._released_hold_receipt = None
+                        self._replay_token = token
                         result = {"ok": True}
                     elif method == "get_tracking_impedance":
                         if args:
@@ -131,11 +140,20 @@ class ZMQServerRobot:
                         self._robot._online_references = deque()
                         self._robot._online_log_session = token
                         self._robot._online_velocity_log = deque(maxlen=2048)
-                        self._robot.set_replay_mode("ee")
+                        if getattr(self._robot, '_tracking_native_hold', None):
+                            from teleop.tracking_impedance import start
+                            start(self._robot)
+                        else:
+                            self._robot.set_replay_mode("ee")
                         result = snapshot(self._robot)
                     elif method == "queue_online_reference":
                         from teleop.tracking_impedance import queue_online_reference
                         result = queue_online_reference(self._robot, **args)
+                    elif method == "hold_tracking_target":
+                        from teleop.tracking_hold import freeze
+                        if set(args) != {"position_tolerance_m", "rotation_tolerance_rad"}:
+                            raise ValueError("Holding requires explicit tolerances")
+                        result = freeze(self._robot, **args)
                     elif method == "get_online_velocity_log":
                         if args.get("session") != getattr(self._robot,"_online_log_session",None) or not args.get("session"):
                             raise ValueError("Unknown online session")
@@ -183,13 +201,23 @@ class ZMQServerRobot:
                         result = self._robot.set_replay_mode(**args)
                     elif method == "command_replay_joints":
                         result = self._robot.command_replay_joints(**args)
+                    elif method == "release_tracking_hold":
+                        if args:
+                            raise ValueError("Native holding release accepts no arguments")
+                        from teleop.tracking_hold import handoff
+                        retained = handoff(self._robot)
+                        result = {"ok": True, "holding": retained, "released_at_ns": time.time_ns()}
+                        self._released_hold_token = self._replay_token
+                        self._released_hold_receipt = result
+                        self._replay_token = None
+                        self._replay_original_mode = None
                     elif method == "release_replay":
                         # Same-mode settled default holds retain their target;
                         # custom tracking experiments still restore defaults at
                         # the measured pose. Keep ownership if restoration fails.
                         from teleop.tracking_impedance import clear
                         had_tracking = any(getattr(self._robot, key, None) is not None for key in
-                                           ('_tracking_impedance_override', '_tracking_impedance_applied', '_tracking_native'))
+                                           ('_tracking_impedance_override', '_tracking_impedance_applied', '_tracking_native', '_tracking_native_hold'))
                         if getattr(self._robot,'_tracking_native',None):
                             from teleop.tracking_native import finish
                             finish(self._robot)

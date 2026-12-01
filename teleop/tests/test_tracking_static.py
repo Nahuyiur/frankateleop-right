@@ -67,7 +67,7 @@ def reference(count=20):
 
 
 def robot(start=True, mode=contract.DEFAULT_VELOCITY_MODE):
-    r=fr3.fr3Robot.__new__(fr3.fr3Robot);r.robot=Interface();r.control_mode='ee';r._ik_mode='dik'
+    r=fr3.fr3Robot.__new__(fr3.fr3Robot);r.robot=Interface();r.control_mode='ee';r._ik_mode='dik';r._cartesian_policy_started=False
     if start:
         helper.configure(r,contract.BASELINE,reference(),mode);r._start_control_mode('ee')
     return r
@@ -180,7 +180,7 @@ def test_owned_rpc_configuration_and_restore():
         assert 'error' in call('configure_tracking_impedance',gains=contract.BASELINE,replay_token='owned')
         result=call('configure_tracking_impedance',gains=contract.BASELINE,reference=reference(),velocity_mode=contract.DEFAULT_VELOCITY_MODE,replay_token='owned')
         assert result['reference']['count']==20 and result['velocity_reference']==contract.VELOCITY_REFERENCE
-        assert call('set_replay_mode',mode='ee',replay_token='owned') is None
+        assert call('set_replay_mode',mode='ee',replay_token='owned') == {'preserved_target': False}
         assert call('get_tracking_impedance')['applied']['velocity_reference']==contract.VELOCITY_REFERENCE
         assert 'error' in call('configure_tracking_record',record_id=456,replay_token='owned')
         assert 'error' in call('release_replay',replay_token='other')
