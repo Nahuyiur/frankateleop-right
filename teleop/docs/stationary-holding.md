@@ -33,3 +33,6 @@ source time, measured pose errors and acknowledged mode-update index. Logging
 is outside the realtime policy loop. These events do not claim a directly
 measured integral torque. Offline tests use fake feedback and an ephemeral ZMQ
 server with no robot client.
+
+## Right-arm RPC worker retention
+The first guarded hardware check stopped at FCI 0.98 before the first trajectory target. The right server still used gRPC default MAX_POLLERS=2; retain up to 8 idle workers as previously validated on the left. No scheduling priority or control thresholds change. Two isolated 120-update A/B runs reduced distinct worker IDs from 27/100 to 3/4; ordinary-scheduler latency varied and does not establish realtime acceptance. The isolated new-policy fixture exercised streamed/owned/native/ordinary modes with no hardware commands. Holding precision still requires hardware validation.

@@ -15,6 +15,8 @@ void *RunServer(void *server_address_ptr) {
 
   // Build service
   ServerBuilder builder;
+  // Retain workers across concurrent control, feedback and parameter RPCs.
+  builder.SetSyncServerOption(ServerBuilder::SyncServerOption::MAX_POLLERS, 8);
   builder.AddListeningPort(server_address, grpc::InsecureServerCredentials());
   builder.RegisterService(&service);
   std::unique_ptr<Server> server(builder.BuildAndStart());
