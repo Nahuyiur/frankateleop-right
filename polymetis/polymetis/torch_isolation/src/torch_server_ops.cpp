@@ -225,6 +225,9 @@ void TorchScriptedController::warmup_controller(
       module_->data.get_method("update")(warmup_update_input);
     }
     this->forward(init_robot_state);
+    // This method is called inside every real-time ControlUpdate too.
+    // Compile its cold path before activation; the backup below restores state.
+    this->is_terminated();
   }
 
   // Restore targets, counters and all other policy state; only compiled code

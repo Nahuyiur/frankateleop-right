@@ -11,12 +11,18 @@ class StatefulPolicy(toco.PolicyModule):
         self.target = torch.nn.Parameter(torch.ones(7) * 3.)
         self.ticks = 0
         self.updates = 0
+        self.termination_checks = 0
 
     @torch.jit.export
     def update(self, values: Dict[str, torch.Tensor]) -> None:
         for key in values.keys():
             self._param_dict[key].data.copy_(values[key])
         self.updates += 1
+
+    @torch.jit.export
+    def is_terminated(self) -> bool:
+        self.termination_checks += 1
+        return self.termination_checks >= 3
 
     def forward(self, state: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
         self.ticks += 1

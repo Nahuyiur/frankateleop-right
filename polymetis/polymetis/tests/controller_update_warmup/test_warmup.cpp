@@ -24,5 +24,7 @@ int main() {
   policy.param_dict_update_module();
   expect(policy.forward(state),112.); // new target=9, tick=3, exactly 1 update
   if(policy.is_terminated())throw std::runtime_error("warmup changed termination state");
+  if(policy.is_terminated())throw std::runtime_error("termination counter was not restored");
+  if(!policy.is_terminated())throw std::runtime_error("termination behavior changed");
   std::cout << "warmup preserves target, counter, update count and termination; live update takes effect" << std::endl;
 }
