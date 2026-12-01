@@ -405,12 +405,17 @@ Status PolymetisControllerServerImpl::UpdateController(
   if (custom_controller_context_.status == RUNNING) {
     try {
       custom_controller_context_.controller_mtx.lock();
+      const auto update_begin=mozi::mono_ns();
+      const auto update_cpu_begin=mozi::PolicyTrace::thread_cpu_ns();
       if (trace_update) mozi_policy_trace_->emit(13,mozi_generation_,mozi_revision_,robot_state_buffer_.size());
       interval->set_start(robot_state_buffer_.size());
       custom_controller_context_.custom_controller->param_dict_update_module();
+      const auto update_cpu_end=mozi::PolicyTrace::thread_cpu_ns();
+      const auto update_end=mozi::mono_ns();
       ++mozi_revision_;
       if(mozi_policy_trace_)mozi_policy_trace_->emit(2,mozi_generation_,mozi_revision_,interval->start());
       custom_controller_context_.controller_mtx.unlock();
+      if(trace_update)mozi_policy_trace_->update_timing(mozi_generation_,mozi_revision_,interval->start(),update_begin,update_end,update_cpu_begin,update_cpu_end);
 
     } catch (const std::exception &e) {
       custom_controller_context_.controller_mtx.unlock();
