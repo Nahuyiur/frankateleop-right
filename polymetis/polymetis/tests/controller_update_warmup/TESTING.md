@@ -87,3 +87,57 @@ A live alignment run stopped at FCI 0.97. The fifth plan's parameter revision 51
 The controller mutex now uses PTHREAD_PRIO_INHERIT. Its constructor fails if the required protocol cannot be installed. Targets, gains, torque/FCI/freshness guards and cancellation behavior are unchanged. New policy trace kind21 logs locked/completed monotonic timestamps and thread CPU timestamps for each update; non-CPU elapsed time can now be distinguished from computation. It uses the existing bounded asynchronous queue.
 
 Compile test_priority_inheritance.cpp with C++17, pthreads, and the include directory, then run on an unused CPU4 with FIFO permission. It creates only synthetic threads, no robot connection. Three trials: ordinary lock 8112-8148 us, inheritance lock 104.7-107.2 us. Also run an isolated fake-robot server on loopback50151 with TrackingHybrid policy and streamed/held/native-held mode changes; 120 parameter updates completed and emitted 120 kind21 records with zero drops. This is functional and scheduling regression coverage, not a guarantee of permanent hardware latency.
+
+## Control-tick parameter handoff (2026-12-23)
+
+On the right arm, an update held the controller mutex for 1974.8 us while
+using only 30.7 us of thread CPU. ControlUpdate waited 1905.5 us within a
+2273.9 us RPC. Priority inheritance was already enabled. These timestamps
+identify the dependency but cannot distinguish causes of the off-CPU time.
+
+UpdateController now deserializes one input at a time under service_mtx_ and
+publishes it with release ordering. Only a running control tick can claim it,
+call the prewarmed update method and run forward. The producer cannot reuse
+the input until the control thread finishes. The RPC returns the index of
+the tick that used that revision. An unclaimed request can be withdrawn on
+cancellation or expiry. The existing robot freshness window and an earlier
+RPC deadline bound pending time. A claimed request cannot be rolled back.
+If the tick throws, the update fails and the controller transitions to
+TERMINATING. Keep controller updates short and prewarmed, since their actual
+CPU work now counts against the tick budget.
+
+Trace kinds 10–12 stay on the RPC worker. Kind 13 now denotes start of
+application on the control thread. Kind 21 measures application, and its
+locked_ns field now marks the start of application within the tick. Kinds 2
+and 3 share generation, revision and index for a successful update. Kind 20
+still records only slow handlers. Its forwarded_ns now includes the check
+for policy termination.
+
+Run from polymetis/polymetis with the backend libraries and a freshly
+rebuilt server (see the protobuf note above).
+
+```bash
+tests=tests/controller_update_warmup
+g++ -std=c++17 -O2 -pthread -Iinclude "$tests/test_controller_update_slot.cpp" -o test_slot
+./test_slot
+python "$tests/offline_tick_update.py" ./build/run_server
+```
+
+The first test suspends the producer after publication. It covers cancellation,
+expiry, failure, inactive controllers and slot reuse. The second starts a
+synthetic controller on a private Unix socket. It checks the returned index
+against the actual output change, timeout without a tick, invalid input,
+termination and replacement. The invalid key intentionally causes a logged
+TorchScript exception. The final assertion checks successful reuse.
+
+For a latency comparison, build separate test executables with a 1975 us
+producer delay immediately after the old update takes the mutex and after
+the new update publishes Pending. Never install the instrumented binaries.
+A synthetic 1 kHz C++ client and FIFO server on separate non-robot cores
+used TrackingHybrid, with 120 updates per build. Update ticks over 1 ms
+fell from 120 to 0, maximum RPC from 2367.7 to 517.6 us. With injection
+removed, the candidate acknowledged 600/600 updates on the corresponding
+forward ticks, maximum 559.0 us over 6890 active ticks. These are isolated
+software results. Non-realtime clients still showed occasional overruns.
+Repeat the native FCI check on the idle, supervised station before claiming
+hardware acceptance. The 0.99 guard remains in effect.

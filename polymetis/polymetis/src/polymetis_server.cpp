@@ -7,8 +7,9 @@
 #include "polymetis/polymetis_server.hpp"
 
 namespace {
-// gRPC workers inherit the control server's FIFO priority. Bulk log export must
-// yield to the 1 kHz ControlUpdate handler, including during stream writes.
+// gRPC workers inherit the control server's FIFO priority. Yield to the
+// 1 kHz handler during policy loading, parameter decoding and log export.
+// Restore the worker priority on errors and cancellation as well as success.
 class ScopedServerPriority {
 public:
   explicit ScopedServerPriority(PolymetisControllerServerImpl &server)
@@ -199,11 +200,11 @@ PolymetisControllerServerImpl::ControlUpdate(ServerContext *context,
         robot_state->tracking_control_path(),robot_state->robot_time_ms());
   }
 
-  // Lock to prevent 1) controller updates while controller is running; 2)
-  // external termination during controller selection, which might cause loading
-  // of a uninitialized default controller
+  // SetController and TerminateController still serialize lifecycle changes
+  // with this tick. Parameter RPCs no longer take this mutex.
   const auto timing_state_ready=mozi::mono_ns();
-  custom_controller_context_.controller_mtx.lock();
+  std::unique_lock<mozi::PriorityInheritanceMutex> controller_lock(
+      custom_controller_context_.controller_mtx);
   const auto timing_locked=mozi::mono_ns();
 
   // Update episode markers
@@ -226,14 +227,35 @@ PolymetisControllerServerImpl::ControlUpdate(ServerContext *context,
   }
 
   // Select controller
+  const bool running = custom_controller_context_.status == RUNNING;
   TorchScriptedController *controller;
-  if (custom_controller_context_.status == RUNNING) {
+  if (running) {
     controller = custom_controller_context_.custom_controller.get();
   } else {
     controller = robot_client_context_.default_controller;
   }
+  // Apply only the preloaded dictionary, on the same thread as forward().
+  // An RPC waiting for this tick cannot own controller_mtx.
+  using Update = mozi::ControllerUpdateSlot;
   std::vector<float> desired_torque;
+  const bool updating = update_slot_.claim(running);
   try {
+    if (updating) {
+      const auto index = robot_state_buffer_.size();
+      const auto begin = mozi::mono_ns();
+      const auto cpu_begin = mozi::PolicyTrace::thread_cpu_ns();
+      if (mozi_policy_trace_)
+        mozi_policy_trace_->emit(13, mozi_generation_, mozi_revision_, index);
+      controller->param_dict_update_module();
+      const auto cpu_end = mozi::PolicyTrace::thread_cpu_ns();
+      const auto end = mozi::mono_ns();
+      ++mozi_revision_;
+      if (mozi_policy_trace_) {
+        mozi_policy_trace_->emit(2, mozi_generation_, mozi_revision_, index);
+        mozi_policy_trace_->update_timing(mozi_generation_, mozi_revision_, index,
+                                          begin, end, cpu_begin, cpu_end);
+      }
+    }
     desired_torque = controller->forward(*torch_robot_state_);
     const auto& trace=controller->tracking_trace;
     if(custom_controller_context_.status==RUNNING && trace.size()==22) {
@@ -258,16 +280,28 @@ PolymetisControllerServerImpl::ControlUpdate(ServerContext *context,
       command->set_phase(static_cast<unsigned>(native[27]));
     }
     // This is the first successful forward using the parameter revision,
-    // recorded under the SAME pre-existing mutex as parameter updates.
+    // in the same tick as parameter application.
     if(custom_controller_context_.status==RUNNING && mozi_first_revision_!=mozi_revision_) {
       if(mozi_policy_trace_)mozi_policy_trace_->emit(3,mozi_generation_,mozi_revision_,robot_state_buffer_.size(),
           uint64_t(robot_state->timestamp().seconds())*1000000000ULL+robot_state->timestamp().nanos());
       mozi_first_revision_=mozi_revision_;
     }
+    // Do not release the controller or acknowledge the update until this
+    // tick has finished reading the policy, including its termination flag.
+    if (running) {
+      ++custom_controller_context_.timestep;
+      if (controller->is_terminated())
+        custom_controller_context_.status = TERMINATING;
+    }
   } catch (const std::exception &e) {
-    custom_controller_context_.controller_mtx.unlock();
-    std::string error_msg =
-        "Failed to run controller forward function: " + std::string(e.what());
+    if (updating) {
+      // Never run a partially mutated policy on the next tick.
+      custom_controller_context_.status = TERMINATING;
+      update_slot_.finish(Update::State::Failed);
+    }
+    controller_lock.unlock();
+    const std::string error_msg =
+        "Controller tick failed: " + std::string(e.what());
     spdlog::error(error_msg);
     return Status(StatusCode::CANCELLED, error_msg);
   }
@@ -276,7 +310,9 @@ PolymetisControllerServerImpl::ControlUpdate(ServerContext *context,
   const auto timing_forwarded=mozi::mono_ns();
   const auto timing_generation=mozi_generation_,timing_revision=mozi_revision_;
   const auto timing_index=robot_state_buffer_.size();
-  custom_controller_context_.controller_mtx.unlock();
+  if (updating)
+    update_slot_.finish(Update::State::Applied, timing_index);
+  controller_lock.unlock();
   for (int i = 0; i < num_dofs_; i++) {
     torque_command->add_joint_torques(desired_torque[i]);
   }
@@ -289,14 +325,6 @@ PolymetisControllerServerImpl::ControlUpdate(ServerContext *context,
         torque_command->joint_torques(i));
   }
   robot_state_buffer_.append(robot_state_copy);
-
-  // Update timestep & check termination
-  if (custom_controller_context_.status == RUNNING) {
-    custom_controller_context_.timestep++;
-    if (controller->is_terminated()) {
-      custom_controller_context_.status = TERMINATING;
-    }
-  }
 
   robot_client_context_.last_update_ns = getNanoseconds();
 
@@ -316,7 +344,7 @@ Status PolymetisControllerServerImpl::SetController(
     LogInterval *interval) {
   std::lock_guard<std::mutex> service_lock(service_mtx_);
 
-  int orig_prio = setThreadPriority(RT_LOW_PRIO);
+  ScopedServerPriority service_priority(*this);
 
   interval->set_start(-1);
   interval->set_end(-1);
@@ -366,15 +394,16 @@ Status PolymetisControllerServerImpl::SetController(
   }
   interval->set_start(custom_controller_context_.episode_begin);
 
-  setThreadPriority(orig_prio);
   return Status::OK;
 }
 
 Status PolymetisControllerServerImpl::UpdateController(
     ServerContext *context, ServerReader<ControllerChunk> *stream,
     LogInterval *interval) {
+  using Update = mozi::ControllerUpdateSlot;
+  const auto entered = Update::Clock::now();
   std::lock_guard<std::mutex> service_lock(service_mtx_);
-  int orig_prio = setThreadPriority(RT_LOW_PRIO);
+  ScopedServerPriority service_priority(*this);
   const bool trace_update = bool(mozi_policy_trace_);
   if (trace_update) mozi_policy_trace_->emit(10,mozi_generation_,mozi_revision_,robot_state_buffer_.size());
 
@@ -391,50 +420,51 @@ Status PolymetisControllerServerImpl::UpdateController(
     }
   }
 
-  // Load param container
-  if (trace_update) mozi_policy_trace_->emit(11,mozi_generation_,mozi_revision_,robot_state_buffer_.size());
-  if (!custom_controller_context_.custom_controller->param_dict_load(
-          updates_model_buffer_.data(), updates_model_buffer_.size())) {
-    std::string error_msg = "Failed to load new controller params.";
-    spdlog::error(error_msg);
-    return Status(StatusCode::CANCELLED, error_msg);
+  // Decode away from the control loop. service_mtx_ excludes concurrent
+  // Set/Terminate/Update RPCs until this request is applied or withdrawn.
+  if (custom_controller_context_.status != RUNNING ||
+      !custom_controller_context_.custom_controller)
+    return Status(StatusCode::FAILED_PRECONDITION, "No controller running");
+  if (trace_update)
+    mozi_policy_trace_->emit(11, mozi_generation_, mozi_revision_,
+                             robot_state_buffer_.size());
+  try {
+    if (!custom_controller_context_.custom_controller->param_dict_load(
+            updates_model_buffer_.data(), updates_model_buffer_.size()))
+      return Status(StatusCode::CANCELLED, "Failed to load controller params");
+  } catch (const std::exception &e) {
+    return Status(StatusCode::CANCELLED, e.what());
   }
+  if (trace_update)
+    mozi_policy_trace_->emit(12, mozi_generation_, mozi_revision_,
+                             robot_state_buffer_.size());
 
-  // Update controller & set intervals
-  if (trace_update) mozi_policy_trace_->emit(12,mozi_generation_,mozi_revision_,robot_state_buffer_.size());
-  if (custom_controller_context_.status == RUNNING) {
-    try {
-      custom_controller_context_.controller_mtx.lock();
-      const auto update_begin=mozi::mono_ns();
-      const auto update_cpu_begin=mozi::PolicyTrace::thread_cpu_ns();
-      if (trace_update) mozi_policy_trace_->emit(13,mozi_generation_,mozi_revision_,robot_state_buffer_.size());
-      interval->set_start(robot_state_buffer_.size());
-      custom_controller_context_.custom_controller->param_dict_update_module();
-      const auto update_cpu_end=mozi::PolicyTrace::thread_cpu_ns();
-      const auto update_end=mozi::mono_ns();
-      ++mozi_revision_;
-      if(mozi_policy_trace_)mozi_policy_trace_->emit(2,mozi_generation_,mozi_revision_,interval->start());
-      custom_controller_context_.controller_mtx.unlock();
-      if(trace_update)mozi_policy_trace_->update_timing(mozi_generation_,mozi_revision_,interval->start(),update_begin,update_end,update_cpu_begin,update_cpu_end);
+  // Never keep a target pending past either the robot freshness window
+  // or the client deadline, even when the producer is descheduled.
+  auto deadline = entered + std::chrono::nanoseconds(threshold_ns_);
+  const auto now = Update::Clock::now();
+  const auto remaining = context->deadline() - std::chrono::system_clock::now();
+  if (now >= deadline || remaining <= std::chrono::nanoseconds::zero())
+    return Status(StatusCode::DEADLINE_EXCEEDED, "Controller update expired");
+  if (remaining < deadline - now)
+    deadline = now + remaining;
+  if (context->IsCancelled() || custom_controller_context_.status != RUNNING)
+    return Status(StatusCode::CANCELLED, "Controller update cancelled");
 
-    } catch (const std::exception &e) {
-      custom_controller_context_.controller_mtx.unlock();
-
-      std::string error_msg =
-          "Failed to update controller: " + std::string(e.what());
-      spdlog::error(error_msg);
-      return Status(StatusCode::CANCELLED, error_msg);
-    }
-
-  } else {
-    std::string error_msg =
-        "Tried to perform a controller update with no controller running.";
-    spdlog::warn(error_msg);
-    return Status(StatusCode::CANCELLED, error_msg);
+  uint64_t index = 0;
+  const auto result = update_slot_.submit(
+      deadline, [context] { return context->IsCancelled(); }, index);
+  if (result == Update::State::Applied) {
+    interval->set_start(index);
+    return Status::OK;
   }
-
-  setThreadPriority(orig_prio);
-  return Status::OK;
+  if (result == Update::State::Inactive)
+    return Status(StatusCode::FAILED_PRECONDITION, "Controller stopped before update");
+  if (result == Update::State::Expired && !context->IsCancelled())
+    return Status(StatusCode::DEADLINE_EXCEEDED, "No control tick before update deadline");
+  if (result == Update::State::Failed)
+    return Status(StatusCode::CANCELLED, "Controller tick failed during update");
+  return Status(StatusCode::CANCELLED, "Controller update cancelled");
 }
 
 Status PolymetisControllerServerImpl::TerminateController(

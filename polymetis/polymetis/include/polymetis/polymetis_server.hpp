@@ -11,6 +11,7 @@
 #include <fstream>
 #include <mutex>
 #include "priority_inheritance_mutex.hpp"
+#include "controller_update_slot.hpp"
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -60,7 +61,7 @@ struct CustomControllerContext {
   uint episode_begin = -1;
   uint episode_end = -1;
   uint timestep = 0;
-  ControllerStatus status = UNINITIALIZED;
+  std::atomic<ControllerStatus> status{UNINITIALIZED};
   mozi::PriorityInheritanceMutex controller_mtx;
   std::unique_ptr<TorchScriptedController> custom_controller;
 };
@@ -172,6 +173,7 @@ private:
   long int threshold_ns_ = THRESHOLD_NS;
 
   std::mutex service_mtx_;
+  mozi::ControllerUpdateSlot update_slot_;
 
   CircularBuffer<RobotState> robot_state_buffer_ =
       CircularBuffer<RobotState>(MAX_CIRCULAR_BUFFER_SIZE);
